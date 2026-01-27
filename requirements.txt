@@ -1,7 +1,5 @@
 Flask==3.0.0
 Flask-CORS==4.0.0
 playwright==1.40.0
-beautifulsoup4==4.12.3
 aiohttp==3.9.1
-nest_asyncio==1.6.0
-requests==2.31.0
+gunicorn==21.2.0
