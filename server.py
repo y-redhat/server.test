@@ -11,18 +11,24 @@ from datetime import datetime
 from urllib.parse import urljoin, urlparse
 from playwright.async_api import async_playwright
 import os
+import logging
+
+# ロギング設定
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 CORS(app)
 
 # Render環境で必要な環境変数設定
-os.environ['PLAYWRIGHT_BROWSERS_PATH'] = '0'  # Renderのキャッシュパスを利用
-os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH'] = ''  # デフォルトを使用
+os.environ['PLAYWRIGHT_BROWSERS_PATH'] = '/opt/render/.cache/ms-playwright'
+os.environ['PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS'] = '1'
 
 # サーバー統計
 server_stats = {
     'start_time': datetime.now(),
-    'total_requests': 0
+    'total_requests': 0,
+    'active_requests': 0
 }
 
 @app.route('/')
@@ -30,11 +36,14 @@ def home():
     """ホームページ"""
     return jsonify({
         'server': 'dynamic-crawler-api',
-        'version': '3.0.0',
+        'version': '3.1.0',
+        'status': 'running',
+        'python_version': os.sys.version,
         'endpoints': {
             '/': 'この情報',
             '/api/crawl': '動的クロール (POST) - 主要エンドポイント',
-            '/health': 'ヘルスチェック'
+            '/health': 'ヘルスチェック',
+            '/stats': 'サーバー統計'
         },
         'features': [
             'JavaScript実行による完全レンダリング',
@@ -48,12 +57,25 @@ def home():
 @app.route('/health')
 def health():
     """ヘルスチェック"""
-    return jsonify({'status': 'healthy', 'timestamp': datetime.now().isoformat()})
+    return jsonify({
+        'status': 'healthy',
+        'timestamp': datetime.now().isoformat(),
+        'uptime': str(datetime.now() - server_stats['start_time'])
+    })
+
+@app.route('/stats')
+def stats():
+    """サーバー統計"""
+    return jsonify({
+        **server_stats,
+        'timestamp': datetime.now().isoformat()
+    })
 
 async def download_resource(session, url):
     """リソースをダウンロードしてBase64エンコード"""
     try:
-        async with session.get(url, timeout=10) as response:
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with session.get(url, timeout=timeout) as response:
             if response.status == 200:
                 content = await response.read()
                 # MIMEタイプを推測
@@ -62,14 +84,17 @@ async def download_resource(session, url):
                 return {
                     'data': f"data:{content_type};base64,{b64_data}",
                     'size': len(content),
-                    'success': True
+                    'success': True,
+                    'url': url
                 }
     except Exception as e:
-        pass
-    return {'success': False}
+        logger.warning(f"Failed to download {url}: {str(e)}")
+    return {'success': False, 'url': url}
 
 async def dynamic_crawl_with_playwright(url):
     """Playwrightを使用した動的クロールの核心処理"""
+    logger.info(f"Starting dynamic crawl: {url}")
+    
     results = {
         'url': url,
         'html': '',
@@ -83,130 +108,164 @@ async def dynamic_crawl_with_playwright(url):
         'screenshot': None
     }
     
-    async with async_playwright() as p:
-        # Render環境用の設定でブラウザ起動
-        browser = await p.chromium.launch(
-            headless=True,
-            args=['--no-sandbox', '--disable-setuid-sandbox']
-        )
-        
-        context = await browser.new_context(
-            viewport={'width': 1920, 'height': 1080},
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        )
-        
-        page = await context.new_page()
-        
-        try:
-            print(f"Dynamic crawl started: {url}")
+    try:
+        async with async_playwright() as p:
+            # Render環境用の設定でブラウザ起動
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    '--no-sandbox',
+                    '--disable-setuid-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--disable-gpu',
+                    '--disable-software-rasterizer',
+                    '--disable-background-networking',
+                    '--disable-default-apps',
+                    '--disable-extensions',
+                    '--disable-sync',
+                    '--disable-translate',
+                    '--metrics-recording-only',
+                    '--mute-audio',
+                    '--no-first-run',
+                    '--single-process'
+                ]
+            )
             
-            # 1. ページに移動して完全にロードを待つ
-            await page.goto(url, wait_until='networkidle')
-            await page.wait_for_load_state('networkidle')
+            context = await browser.new_context(
+                viewport={'width': 1920, 'height': 1080},
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                java_script_enabled=True,
+                ignore_https_errors=True
+            )
             
-            # 2. スクロールをシミュレートして遅延読み込みコンテンツを取得
-            await page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
-            await page.wait_for_timeout(1000)
-            await page.evaluate('window.scrollTo(0, 0)')
-            await page.wait_for_timeout(500)
+            page = await context.new_page()
+            page.set_default_timeout(30000)
             
-            # 3. 完全にレンダリングされたHTMLを取得
-            results['html'] = await page.content()
-            
-            # 4. スクリーンショットを取得（オプション）
-            screenshot_buffer = await page.screenshot(full_page=True)
-            results['screenshot'] = base64.b64encode(screenshot_buffer).decode('utf-8')
-            
-            # 5. メタデータを収集
-            results['metadata'] = {
-                'title': await page.title(),
-                'viewport': await page.evaluate('() => document.querySelector("meta[name=\"viewport\"]")?.content || ""'),
-                'description': await page.evaluate('() => document.querySelector("meta[name=\"description\"]")?.content || ""')
-            }
-            
-            # 6. すべてのリソースを収集
-            async with aiohttp.ClientSession() as session:
-                # 画像の収集とBase64エンコード
-                image_elements = await page.query_selector_all('img[src]')
-                image_tasks = []
-                for idx, img in enumerate(image_elements[:10]):  # 最初の10画像のみ（パフォーマンス考慮）
-                    src = await img.get_attribute('src')
-                    if src and not src.startswith('data:'):
-                        full_url = urljoin(url, src)
-                        image_tasks.append(download_resource(session, full_url))
+            try:
+                # 1. ページに移動して完全にロードを待つ
+                logger.info(f"Navigating to {url}")
+                response = await page.goto(url, wait_until='domcontentloaded', timeout=30000)
                 
-                if image_tasks:
-                    image_results = await asyncio.gather(*image_tasks)
-                    for res in image_results:
-                        if res['success']:
-                            results['resources']['images'].append(res)
+                if not response or not response.ok:
+                    raise Exception(f"Failed to load page: {response.status if response else 'No response'}")
                 
-                # CSSの収集
-                style_elements = await page.query_selector_all('link[rel="stylesheet"][href]')
-                for style in style_elements:
-                    href = await style.get_attribute('href')
-                    if href:
-                        full_url = urljoin(url, href)
-                        results['resources']['stylesheets'].append({
-                            'url': full_url,
-                            'media': await style.get_attribute('media') or 'all'
-                        })
+                await page.wait_for_load_state('networkidle', timeout=30000)
                 
-                # JavaScriptの収集
-                script_elements = await page.query_selector_all('script[src]')
-                for script in script_elements:
-                    src = await script.get_attribute('src')
-                    if src:
-                        full_url = urljoin(url, src)
-                        results['resources']['scripts'].append({
-                            'url': full_url,
-                            'type': await script.get_attribute('type') or 'text/javascript'
-                        })
+                # 2. スクロールをシミュレート
+                await page.evaluate('''
+                    async () => {
+                        await new Promise(resolve => {
+                            let totalHeight = 0;
+                            const distance = 100;
+                            const timer = setInterval(() => {
+                                window.scrollBy(0, distance);
+                                totalHeight += distance;
+                                if (totalHeight >= document.body.scrollHeight) {
+                                    clearInterval(timer);
+                                    resolve();
+                                }
+                            }, 100);
+                        });
+                    }
+                ''')
                 
-                # 動画の収集
-                video_elements = await page.query_selector_all('video source[src], video[src]')
-                for video in video_elements:
-                    src = await video.get_attribute('src')
-                    if src:
-                        full_url = urljoin(url, src)
-                        results['resources']['videos'].append({
-                            'url': full_url,
-                            'type': await video.get_attribute('type') or 'video/mp4'
-                        })
-            
-            # 7. iframeコンテンツの処理
-            iframe_elements = await page.query_selector_all('iframe[src]')
-            if iframe_elements:
-                results['iframes'] = []
-                for iframe in iframe_elements[:3]:  # 最初の3つのiframeのみ
-                    src = await iframe.get_attribute('src')
-                    if src:
-                        full_url = urljoin(url, src)
-                        results['iframes'].append({
-                            'url': full_url,
-                            'width': await iframe.get_attribute('width'),
-                            'height': await iframe.get_attribute('height')
-                        })
-            
-            print(f"Dynamic crawl completed: {len(results['resources']['images'])} images, {len(results['html'])} chars")
-            
-        except Exception as e:
-            print(f"Error during crawl: {str(e)}")
-            raise e
-        finally:
-            await browser.close()
+                await page.wait_for_timeout(2000)
+                
+                # 3. 完全にレンダリングされたHTMLを取得
+                results['html'] = await page.content()
+                logger.info(f"HTML content length: {len(results['html'])}")
+                
+                # 4. スクリーンショットを取得（オプション）
+                try:
+                    screenshot_buffer = await page.screenshot(full_page=False, type='jpeg', quality=70)
+                    results['screenshot'] = base64.b64encode(screenshot_buffer).decode('utf-8')
+                except Exception as e:
+                    logger.warning(f"Screenshot failed: {str(e)}")
+                
+                # 5. メタデータを収集
+                results['metadata'] = {
+                    'title': await page.title() or '',
+                    'viewport': await page.evaluate('''() => {
+                        const meta = document.querySelector('meta[name="viewport"]');
+                        return meta ? meta.content : '';
+                    }''') or '',
+                    'description': await page.evaluate('''() => {
+                        const meta = document.querySelector('meta[name="description"]');
+                        return meta ? meta.content : '';
+                    }''') or '',
+                    'url': await page.url(),
+                    'status': response.status
+                }
+                
+                # 6. リソース収集（非同期）
+                async with aiohttp.ClientSession() as session:
+                    tasks = []
+                    
+                    # 画像収集（最初の5枚のみ）
+                    images = await page.query_selector_all('img[src]')
+                    for img in images[:5]:
+                        src = await img.get_attribute('src')
+                        if src and not src.startswith('data:'):
+                            full_url = urljoin(url, src)
+                            tasks.append(download_resource(session, full_url))
+                    
+                    # CSS収集
+                    styles = await page.query_selector_all('link[rel="stylesheet"][href]')
+                    for style in styles[:5]:
+                        href = await style.get_attribute('href')
+                        if href:
+                            full_url = urljoin(url, href)
+                            results['resources']['stylesheets'].append({'url': full_url})
+                    
+                    # JavaScript収集
+                    scripts = await page.query_selector_all('script[src]')
+                    for script in scripts[:5]:
+                        src = await script.get_attribute('src')
+                        if src:
+                            full_url = urljoin(url, src)
+                            results['resources']['scripts'].append({'url': full_url})
+                    
+                    # リソースダウンロード実行
+                    if tasks:
+                        download_results = await asyncio.gather(*tasks, return_exceptions=True)
+                        for res in download_results:
+                            if isinstance(res, dict) and res.get('success'):
+                                results['resources']['images'].append(res)
+                
+                logger.info(f"Crawl completed: {len(results['resources']['images'])} images downloaded")
+                
+            except Exception as e:
+                logger.error(f"Error during page processing: {str(e)}")
+                raise
+            finally:
+                await browser.close()
+    
+    except Exception as e:
+        logger.error(f"Playwright error: {str(e)}")
+        raise
     
     return results
+
+def run_async_task(coro):
+    """非同期タスクを実行するヘルパー関数"""
+    try:
+        # Python 3.12以降の実行方法
+        return asyncio.run(coro)
+    except RuntimeError:
+        # 既存のイベントループがある場合
+        loop = asyncio.get_event_loop()
+        return loop.run_until_complete(coro)
 
 @app.route('/api/crawl', methods=['POST'])
 def api_crawl():
     """動的クロールAPIエンドポイント"""
     start_time = time.time()
     server_stats['total_requests'] += 1
+    server_stats['active_requests'] += 1
     
     try:
         # リクエストデータの取得
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
         url = data.get('url')
         
         if not url:
@@ -217,23 +276,27 @@ def api_crawl():
         if not parsed.scheme or not parsed.netloc:
             return jsonify({'error': 'Invalid URL format'}), 400
         
-        # 非同期のクロール関数を実行
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+        # スキームを強制
+        if not parsed.scheme.startswith('http'):
+            url = 'https://' + parsed.netloc + parsed.path
         
-        try:
-            crawl_results = loop.run_until_complete(dynamic_crawl_with_playwright(url))
-        finally:
-            loop.close()
+        logger.info(f"Crawl request: {url}")
         
-        # レスポンスの構築
+        # 非同期クロール実行
+        crawl_results = run_async_task(dynamic_crawl_with_playwright(url))
+        
+        # レスポンスの構築（サイズ制限）
+        html_content = crawl_results['html']
+        if len(html_content) > 100000:
+            html_content = html_content[:100000] + "... [truncated]"
+        
         response_data = {
             'success': True,
             'data': {
                 'url': crawl_results['url'],
                 'metadata': crawl_results['metadata'],
-                'html_preview': crawl_results['html'][:2000] + ('...' if len(crawl_results['html']) > 2000 else ''),
-                'html_full': crawl_results['html'] if len(crawl_results['html']) < 50000 else crawl_results['html'][:50000] + '...',
+                'html_preview': html_content[:5000] + ('...' if len(html_content) > 5000 else ''),
+                'html_full': html_content,
                 'resources_summary': {
                     'images': len(crawl_results['resources']['images']),
                     'stylesheets': len(crawl_results['resources']['stylesheets']),
@@ -241,42 +304,55 @@ def api_crawl():
                     'videos': len(crawl_results['resources']['videos'])
                 },
                 'resources': crawl_results['resources'],
-                'screenshot_available': crawl_results['screenshot'] is not None
+                'screenshot_available': bool(crawl_results['screenshot'])
             },
             'processing_time': round(time.time() - start_time, 2),
             'timestamp': datetime.now().isoformat()
         }
         
-        # Base64スクリーンショットが大きすぎる場合は省略
-        if crawl_results['screenshot'] and len(crawl_results['screenshot']) < 500000:
+        # スクリーンショットが大きすぎる場合は省略
+        if crawl_results['screenshot'] and len(crawl_results['screenshot']) < 200000:
             response_data['data']['screenshot'] = crawl_results['screenshot']
+        else:
+            response_data['data']['screenshot_available'] = False
         
+        logger.info(f"Crawl completed in {response_data['processing_time']}s")
         return jsonify(response_data)
         
     except Exception as e:
         error_trace = traceback.format_exc()
-        print(f"API Error: {str(e)}\n{error_trace}")
+        logger.error(f"API Error: {str(e)}\n{error_trace}")
         
         return jsonify({
             'success': False,
             'error': str(e),
+            'error_type': type(e).__name__,
             'processing_time': round(time.time() - start_time, 2),
             'timestamp': datetime.now().isoformat()
         }), 500
+    finally:
+        server_stats['active_requests'] -= 1
+
+def create_app():
+    """アプリケーション作成（Gunicorn用）"""
+    return app
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     
     print(f"""
     ╔══════════════════════════════════════╗
-    ║   動的クローラーAPI (v3.0.0)         ║
+    ║   動的クローラーAPI (v3.1.0)         ║
     ║   Port: {port}                        ║
+    ║   Python: {os.sys.version.split()[0]}                ║
     ║   Time: {datetime.now()}              ║
     ╚══════════════════════════════════════╝
     """)
     
+    # 開発サーバー
     app.run(
         host='0.0.0.0',
         port=port,
-        debug=False
+        debug=False,
+        threaded=True
     )
