@@ -1,6 +1,6 @@
-Flask==3.0.0
+¥Flask==3.0.0
 Flask-CORS==4.0.0
 playwright==1.40.0
 aiohttp==3.9.1
 gunicorn==21.2.0
-greenlet==2.0.3  # Python 3.13互換性のために追加
+greenlet==3.0.3  # 替换或新增这一行
